@@ -4,7 +4,7 @@
 policies:
   StreamingLLM: {sink: 4}
   H2O: {sink: 4, recent: 32, window: 8, interval: 8}
-  MyPolicy: {}
+  MyPolicy: {sink: 4, window: 8, interval: 16, decay: 0.5, layer_probe_scale: true}
 
 # Settings of the StreamingLLM and H2O baseline rows in local runs.
 references:

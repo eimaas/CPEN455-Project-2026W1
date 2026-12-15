@@ -101,7 +101,7 @@ class H2O(CachePolicy):
 # ---------------------------------------------------------------------------------------
 # Part 4: your improved H2O
 # ---------------------------------------------------------------------------------------
-class MyPolicy(StreamingLLM):
+class MyPolicy(CachePolicy):
     """TODO (Part 4): your improved H2O. Describe the method here.
 
     It starts as a copy of StreamingLLM for local evaluation and validation.json.
