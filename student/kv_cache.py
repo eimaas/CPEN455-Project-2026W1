@@ -36,7 +36,7 @@ class KVCache:
         T = k.shape[2]
         self.k[layer][:, :, self.n:self.n + T] = k
         self.v[layer][:, :, self.n:self.n + T] = v
-        return self.k[layer][:, :, :self.n + T - 1], self.v[layer][:, :, :self.n + T - 1]
+        return self.k[layer][:, :, :self.n + T], self.v[layer][:, :, :self.n + T] # Mutant 1
 
     def advance(self, T):
         self.n += T
@@ -45,7 +45,13 @@ class KVCache:
     def evict_to(self, window):
         """Keep only the `window` most recent tokens in every layer (used by generate_window)."""
         # TODO (Part 2.5)
-        raise NotImplementedError
+        if self.n <= window:
+            return
+        start = self.n - window
+        for layer in range(len(self.k)):
+            self.k[layer][:, :, :window] = self.k[layer][:, :, start:self.n].clone()
+            self.v[layer][:, :, :window] = self.v[layer][:, :, start:self.n].clone()
+        self.n = window
 
 
 def cached_attention(attn, x, cache, layer):
@@ -60,8 +66,11 @@ def cached_attention(attn, x, cache, layer):
     K, V = cache.append(layer, k, v)
 
     # same attention call as nanoGPT's original forward
-    y = F.scaled_dot_product_attention(q, K, V, is_causal=True)
-    y = y.contiguous().view(B, T, C)  # re-assemble all head outputs side by side
+    device = q.device
+    q_len, kv_len = T, K.shape[2]
+    mask = torch.ones(q_len, kv_len, dtype=torch.bool, device=device).tril(diagonal=kv_len - q_len) # Mutant 2
+    y = F.scaled_dot_product_attention(q, K, V, attn_mask=mask)
+    y = y.transpose(1, 2).contiguous().view(B, T, C)  # re-assemble all head outputs side by side : Mutant 3
     return attn.c_proj(y)
 
 
@@ -70,13 +79,13 @@ def forward_with_cache(model, idx, cache):
     tr = model.transformer
     T = idx.shape[1]
     assert cache.pos + T <= model.config.block_size, "GPT-2 has only 1,024 position embeddings"
-    pos = torch.arange(cache.n, cache.n + T, dtype=torch.long, device=idx.device)
+    pos = torch.arange(cache.pos, cache.pos + T, dtype=torch.long, device=idx.device) # Mutant 4
     x = tr.wte(idx) + tr.wpe(pos)
     for layer, block in enumerate(tr.h):
         x = x + cached_attention(block.attn, block.ln_1(x), cache, layer)
         x = x + block.mlp(block.ln_2(x))
     cache.advance(T)
-    return model.lm_head(x)
+    return model.lm_head(tr.ln_f(x)) # Mutant 5
 
 
 def _next_token(logits, greedy, temperature, top_k):
@@ -84,10 +93,10 @@ def _next_token(logits, greedy, temperature, top_k):
     from the `top_k` most likely tokens (all tokens if top_k is None)."""
     if greedy:
         return logits.argmax(-1, keepdim=True)
-    logits = logits * temperature
+    logits = logits / temperature # Mutant 6
     if top_k is not None:
         v, _ = torch.topk(logits, min(top_k, logits.size(-1)))
-        logits[logits < v[:, [0]]] = -float("Inf")
+        logits[logits < v[:, [-1]]] = -float("Inf") # Mutant 7
     return torch.multinomial(F.softmax(logits, dim=-1), num_samples=1)
 
 
@@ -101,7 +110,15 @@ def generate_with_cache(model, idx, max_new_tokens, greedy=True, temperature=1.0
     """Prefill the prompt idx [B, T0] once, then feed one token per step.
     Returns [B, T0 + max_new_tokens], like GPT.generate. Use _next_token to pick tokens."""
     # TODO (Part 2.3)
-    raise NotImplementedError
+    B, T0 = idx.shape
+    cache = new_cache(model, B, T0 + max_new_tokens, idx.device, model.transformer.wte.weight.dtype)
+    logits = forward_with_cache(model, idx, cache)[:, -1]
+    out = idx
+    for _ in range(max_new_tokens):
+        nxt = _next_token(logits, greedy, temperature, top_k)
+        out = torch.cat([out, nxt], dim=1)
+        logits = forward_with_cache(model, nxt, cache)[:, -1]
+    return out
 
 
 @torch.no_grad()
@@ -109,4 +126,19 @@ def generate_window(model, idx, max_new_tokens, window=256, greedy=True):
     """generate_with_cache, but the cache keeps only the `window` most recent tokens.
     New tokens keep their true absolute positions (cache.pos), not the cache length."""
     # TODO (Part 2.5)
-    raise NotImplementedError
+    B, T0 = idx.shape
+    cache = new_cache(model, B, T0 + max_new_tokens, idx.device, model.transformer.wte.weight.dtype)
+    out = idx
+    t = 0
+    logits = None
+    while t < T0:
+        chunk = idx[:, t:min(t + window, T0)]
+        logits = forward_with_cache(model, chunk, cache)[:, -1]
+        t += chunk.shape[1]
+        cache.evict_to(window)
+    for _ in range(max_new_tokens):
+        nxt = _next_token(logits, greedy, 1.0, None)
+        out = torch.cat([out, nxt], dim=1)
+        logits = forward_with_cache(model, nxt, cache)[:, -1]
+        cache.evict_to(window)
+    return out

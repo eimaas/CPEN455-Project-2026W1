@@ -30,7 +30,7 @@ def topk_keep(scores, pos, budget, sink=4, recent=32):
     assert sink + recent <= budget, "sinks and recent tokens must fit in the budget"
     m = min(budget, pos.shape[-1])
     s = scores.float().masked_fill(pos < 0, float("-inf"))
-    newest = torch.full_like(pos[..., :1], pos.shape[-1] - 1)
+    newest = pos.masked_fill(pos < 0, -1).max(dim=-1, keepdim=True).values # Mutant 8
     protected = ((pos >= 0) & (pos < sink)) | (pos > newest - recent)
     s = s.masked_fill(protected, float("inf"))
     return s.topk(m, dim=-1).indices.sort(dim=-1).values
@@ -82,13 +82,20 @@ class H2O(CachePolicy):
         """Importance of every cached slot, [B, H, L]: the attention mass it received from the
         last `window` queries. probe(w) returns those attention probabilities, [B, H, w, L]."""
         # TODO (Part 3)
-        raise NotImplementedError
+        a = probe(self.window)                       # [B, H, w, L]
+        return a.sum(dim=2) 
 
     def on_step(self, layer, k, v, pos, step, probe):
         """Return None while the cache is within capacity. When it overflows, keep the sinks,
         the `recent` newest tokens and the top scorers, cutting it to capacity − interval + 1."""
         # TODO (Part 3)
-        raise NotImplementedError
+        cap = self.layer_capacity(layer)
+        L = pos.shape[-1]
+        if L <= cap:
+            return None
+        cut = cap - self.interval + 1
+        sc = self.scores(layer, k, v, pos, probe)
+        return topk_keep(sc, pos, cut, self.sink, self.recent)
 
 
 # ---------------------------------------------------------------------------------------
@@ -101,6 +108,59 @@ class MyPolicy(StreamingLLM):
     Replace it with your H2O and improve it."""
 
     name = "my_policy"
+
+    def __init__(self, budget, model_cfg, sink=4, recent=None, window=8, interval=16,
+                 decay=0.5, layer_probe_scale=True, **kwargs):
+        super().__init__(budget, model_cfg)
+        self.sink = sink
+        # budget-proportional recent window unless explicitly given
+        if recent is None:
+            recent = max(8, self.capacity // 8)
+        self.recent = min(recent, max(1, self.capacity - sink - 1))
+        self.window = window
+        self.interval = interval
+        self.decay = decay
+        self.layer_probe_scale = layer_probe_scale
+        # probe the *window* rows we need; keep window rows available
+        self.probe_window = window
+
+    def _layer_window(self, layer):
+        """Number of probe rows to use at this layer (<= self.window). Later layers get
+        the full window; early layers get fewer rows (cheaper, attention is diffuse)."""
+        if not self.layer_probe_scale:
+            return self.window
+        n = self.n_layer
+        # map layer in [0, n-1] to a fraction in [0.5, 1.0] of the full window
+        frac = 0.5 + 0.5 * (layer / max(1, n - 1))
+        return max(1, min(self.window, int(round(self.window * frac))))
+
+    def _weighted_score(self, a):
+        """a: [B, H, w, L] attention from the last w queries.
+        Recency-weight the rows with geometric decay; the last row (most recent) has weight 1.
+        Returns [B, H, L]."""
+        w = a.shape[2]
+        # weights: oldest -> 0.5^(w-1), ..., newest -> 1.0
+        weights = torch.tensor(
+            [self.decay ** (w - 1 - j) for j in range(w)],
+            dtype=a.dtype, device=a.device,
+        )
+        return (a * weights.view(1, 1, w, 1)).sum(dim=2)
+
+    def scores(self, layer, k, v, pos, probe):
+        w = self._layer_window(layer)
+        a = probe(w)                       # [B, H, w, L]
+        return self._weighted_score(a)     # [B, H, L]
+
+    def on_step(self, layer, k, v, pos, step, probe):
+        cap = self.layer_capacity(layer)
+        L = pos.shape[-1]
+        if L <= cap:
+            return None
+        # lean cut: only trim what we must so the next eviction is `interval-1` steps away
+        cut = max(self.sink + self.recent, cap - self.interval + 1)
+        cut = min(cut, cap)
+        sc = self.scores(layer, k, v, pos, probe)
+        return topk_keep(sc, pos, cut, self.sink, self.recent)
 
 
 POLICIES = {"FullCache": FullCache, "Window": Window, "StreamingLLM": StreamingLLM, "H2O": H2O, "MyPolicy": MyPolicy}

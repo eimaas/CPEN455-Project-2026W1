@@ -2,18 +2,38 @@
 # `explanation` fields (graded by rubric). Use integers for byte counts, no units.
 
 q1_key_cache_shape:            # one layer's key cache, gpt2-medium, 300 tokens, batch 8
-  shape: [0, 0, 0, 0]          # TODO
-  dims: [TODO, TODO, TODO, TODO]
+  shape: [8, 16, 300, 64]
+  dims: [Batch Size, Number of Attention Heads, Sequence Length, Head Dimension]
 
 q2_kv_memory:
-  bytes: 0                     # TODO: KV bytes for gpt2-medium, L = 1024, B = 64, fp16
-  break_even_budget: 0         # TODO: budget whose memory equals vanilla's ~12·B·T·d·2 bytes
+  bytes: 6442450944               # KV bytes for gpt2-medium, L = 1024, B = 64, fp16
+  break_even_budget: 256             # budget whose memory equals vanilla's ~12·B·T·d·2 bytes
   explanation: >
-    TODO
+    For each layer the KV cache stores two tensors for Key and Value, each of shape [B, n_H, T, d_H]
+    T is the number of cached tokens. The total element count across all layers is 2*n_L*B*n_H*T*d_H.
+    Using fp16 (two bytes per element) the total memory in bytes is 4*n_L*B*T*d, d being the hidden dimsension.
+    bytes: 4*24*64*1024*1024 = 6442450944 bytes.
+    Vanilla generation's approximate activation memory: 12*64*1024*1024*2 = 1610612736 bytes.
+    Token budget to match vanilla generation: 256 tokens.
+    
 
 q3_why_not_queries: >
-  TODO
+  A query for a token is used only to compute the attention weights for that single token's output.
+  Once token t's output is computed its query is never needed again.
+  There is no point in storing querys as they aren't needed after they are used.
 
 q4_attention_flops: >
-  TODO
+  B = 8
+  n_L = 24
+  d = 1024
+  Only count attention matmuls.
+  Assuming one multiply-add = 2 FLOPs.
+  Per head cost for QK scores: 2048t FLOPs.
+  Per head cost for weighted sum over V: 2048t FLOPs.
+  Total per step, pet layer, per batch element: 4196t FLOPs.
+  With KV cache: 2*B*n_L*d*t^2 = 393216*t^2 FLOPs
+  Without KV cache (naive):
+  Per head cost for QK: 1024*t^2
+  Per head cost for weighted sum over V: 1024*t^2
+  (2/3)*B*n_L*d*t^3 = 134144*t^3
 
